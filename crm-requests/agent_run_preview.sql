@@ -24,11 +24,17 @@ language sql stable security invoker set search_path = public as $$
        and r.vendor_rank between p_rank_from and p_rank_to
      order by r.owner_key, r.vendor_rank
   ),
-  traced as (   -- owners already sent for phones and emails (any list); live batches only
+  -- Each "already done" check below is worked out once for the whole list, not once
+  -- per owner: every row read here also passes the signed-in user's access check, and
+  -- per-owner scans of the job history ran past Supabase's 8-second limit on a real list.
+  traced as materialized (   -- owners already sent for phones and emails (any list); live batches only
     select distinct r2.owner_key
       from agent_jobs j
       cross join lateral jsonb_array_elements_text(coalesce(j.input -> 'list_row_ids', '[]'::jsonb)) x(id)
-      join list_rows r2 on r2.id::text = x.id
+      -- one keyed lookup per id ("limit 1" keeps it that way); a join here made the
+      -- planner read the whole list, access check and all
+      cross join lateral (select r.owner_key from list_rows r
+                           where r.id = case when x.id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then x.id::uuid end limit 1) r2
      where j.business_id = p_business and j.job_type = 'skiptrace.submit'
        and j.status in ('queued', 'running', 'done')
        and coalesce((j.result ->> 'test_mode')::boolean, false) = false
@@ -36,18 +42,32 @@ language sql stable security invoker set search_path = public as $$
        and not coalesce(j.result ? 'skipped', false)
        and r2.owner_key is not null
   ),
-  o as (
+  mailed_keys as materialized (   -- owners with a piece in any mailing
+    select distinct r4.owner_key
+      from mailing_pieces mp join list_rows r4 on r4.id = mp.list_row_id
+     where mp.business_id = p_business and r4.business_id = p_business and r4.owner_key is not null
+  ),
+  fb_keys as materialized (   -- owners already searched on Facebook, or queued to be
+    select b.owner_key from best b
+      join agent_jobs j on j.idempotency_key = 'person.facebook:' || p_business || ':' || b.owner_key
+     where j.business_id = p_business
+    union
+    select r3.owner_key
+      from agent_jobs j
+      cross join lateral (select r.owner_key from list_rows r
+                           where r.id = case when j.input ->> 'list_row_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                             then (j.input ->> 'list_row_id')::uuid end limit 1) r3
+     where j.business_id = p_business and j.job_type = 'person.facebook'
+       and j.status in ('queued', 'running', 'done') and r3.owner_key is not null
+    union
+    select b.owner_key from best b join people p on p.id = b.person_id where p.facebook_url is not null
+  ),
+  o as materialized (
     select b.*,
            case when b.probate then 'estate' when b.bucket = 'entity' then 'company' else 'person' end as owner_type,
-           (b.mail_selected or exists (select 1 from mailing_pieces mp join list_rows r4 on r4.id = mp.list_row_id
-                                        where r4.business_id = p_business and r4.owner_key = b.owner_key)) as mailed,
+           (b.mail_selected or exists (select 1 from mailed_keys m where m.owner_key = b.owner_key)) as mailed,
            exists (select 1 from traced t where t.owner_key = b.owner_key) as is_traced,
-           (exists (select 1 from agent_jobs j
-                     where j.business_id = p_business and j.idempotency_key = 'person.facebook:' || p_business || ':' || b.owner_key)
-            or exists (select 1 from agent_jobs j join list_rows r3 on r3.id::text = j.input ->> 'list_row_id'
-                        where j.business_id = p_business and j.job_type = 'person.facebook'
-                          and j.status in ('queued', 'running', 'done') and r3.owner_key = b.owner_key)
-            or exists (select 1 from people p where p.id = b.person_id and p.facebook_url is not null)) as fb_done
+           exists (select 1 from fb_keys f where f.owner_key = b.owner_key) as fb_done
       from best b
   ),
   picked as (select * from o where owner_type = any(p_types) and (p_include_mailed or not mailed)),
