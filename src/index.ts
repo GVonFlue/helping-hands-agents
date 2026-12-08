@@ -4,6 +4,22 @@ import { createPool } from './db.ts';
 import { log } from './log.ts';
 import { braveSearch, rateLimited, serperSearch } from './search.ts';
 import { tracerfyClient } from './tracerfy.ts';
+import { setEntitySource, type EntitySource } from './handlers/entityLookup.ts';
+import { opencorporatesSource } from './opencorporates.ts';
+
+// Keeps company lookups at least `minIntervalMs` apart, process-wide.
+function rateLimitedEntity(s: EntitySource, minIntervalMs: number): EntitySource {
+  let next = 0;
+  return {
+    name: s.name,
+    async lookup(name) {
+      const wait = next - Date.now();
+      next = Math.max(Date.now(), next) + minIntervalMs;
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      return s.lookup(name);
+    },
+  };
+}
 import { loop } from './worker.ts';
 
 // Startup problems get one clear log line (never the connection string), then a
@@ -74,6 +90,8 @@ const search = provider ? rateLimited(provider, config.searchMinIntervalMs) : nu
 const tracerfy = config.tracerfyApiKey ? tracerfyClient(config.tracerfyApiKey, config.tracerfyBase) : null;
 // Practice runs from the CRM Control page always go to Tracerfy's free test server.
 const tracerfyPractice = config.tracerfyApiKey ? tracerfyClient(config.tracerfyApiKey, 'https://mock.tracerfy.com') : null;
+// LLC members: OpenCorporates when keyed; otherwise entity.lookup falls back to Tracerfy, then blocked.
+setEntitySource(config.opencorporatesApiKey ? rateLimitedEntity(opencorporatesSource(config.opencorporatesApiKey), config.entityMinIntervalMs) : null);
 
 const stop = new AbortController();
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
