@@ -7,8 +7,10 @@ const Input = z.object({ entity_id: z.string().regex(UUID_RE) });
 
 // Where LLC members come from. The Kansas SOS search sits behind an AWS WAF
 // CAPTCHA ("Human Verification"), so it can't be automated without getting
-// around the CAPTCHA, which we don't do. Until a source is chosen (see README),
-// no source is configured and jobs park as blocked.
+// around the CAPTCHA, which we don't do. Sources, in order:
+//   1. OpenCorporates (licensed registry data), when OPENCORPORATES_API_KEY is set (src/opencorporates.ts)
+//   2. Tracerfy's company trace (paid from Francis's lookup budget), when TRACERFY_API_KEY is set
+//   3. Neither: the job parks as blocked with the reason.
 export type EntityMember = { name: string; title: string | null };
 export type EntityRecord = {
   sosId: string | null;
@@ -22,8 +24,15 @@ export interface EntitySource {
   lookup(entityName: string): Promise<EntityRecord | null>;
 }
 
-export function makeEntityLookup(source: EntitySource | null): Handler {
+// Set once at boot from the environment (src/index.ts), so the registry can stay a static map.
+let configuredSource: EntitySource | null = null;
+export function setEntitySource(s: EntitySource | null): void {
+  configuredSource = s;
+}
+
+export function makeEntityLookup(fixedSource: EntitySource | null): Handler {
   return async (ctx) => {
+    const source = fixedSource ?? configuredSource;
     const { db, job, config } = ctx;
     const parsed = Input.safeParse(job.input);
     if (!parsed.success) return { status: 'failed', error: 'input needs entity_id (uuid)' };
@@ -43,10 +52,22 @@ export function makeEntityLookup(source: EntitySource | null): Handler {
       return {
         status: 'blocked',
         error:
-          'LLC lookups are paused: the Kansas SOS search now requires a human CAPTCHA, ' +
-          'so it cannot be automated. Waiting on a decision about another source.',
+          'LLC lookups are paused: the Kansas SOS search requires a human CAPTCHA, which we never get around. ' +
+          'They start once OPENCORPORATES_API_KEY or TRACERFY_API_KEY is set.',
         result: { reason: 'sos_captcha', entity: entity.name },
       };
+    }
+
+    // Daily cap on provider lookups, so one list-wide click can't use the whole plan in a day.
+    // Over the cap the job waits (no attempt used) and goes out tomorrow.
+    const { rows: today } = await db.query(
+      `select count(*)::int as n from public.agent_jobs
+        where job_type = 'entity.lookup' and status = 'done' and result ->> 'source' = $1
+          and finished_at >= date_trunc('day', now() at time zone 'America/Chicago') at time zone 'America/Chicago'`,
+      [source.name],
+    );
+    if (Number(today[0]?.n ?? 0) >= config.entityDailyLimit) {
+      return { status: 'wait', delaySec: 6 * 3600, result: { reason: 'entity_daily_limit', limit: config.entityDailyLimit } };
     }
 
     const rec = await source.lookup(entity.name);

@@ -9,7 +9,7 @@ import type { Handler } from './types.ts';
 
 export const handlers: Record<string, Handler> = {
   // Scrub
-  'entity.lookup': makeEntityLookup(null), // no source until the SOS CAPTCHA question is settled
+  'entity.lookup': makeEntityLookup(null), // source set at boot: OpenCorporates if keyed, else Tracerfy, else blocked
   'person.facebook': personFacebook,
   'person.lookup': personLookup, // CRM "Find info": queued for the next skip-trace batch
   'skiptrace.submit': skiptraceSubmit,

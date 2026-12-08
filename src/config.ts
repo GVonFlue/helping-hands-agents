@@ -45,6 +45,10 @@ export function loadConfig() {
     facebookMinConfidence: num('FACEBOOK_MIN_CONFIDENCE', 0.6),
 
     entityCacheDays: 90,
+    // LLC members from OpenCorporates (licensed registry data). Off until the key is set.
+    opencorporatesApiKey: process.env.OPENCORPORATES_API_KEY || '',
+    entityDailyLimit: num('ENTITY_DAILY_LIMIT', 100), // companies looked up per day (2 API calls each)
+    entityMinIntervalMs: num('ENTITY_MIN_INTERVAL_MS', 1100),
 
     // Skip trace (Tracerfy). Billed to Francis's Scrub cap (agent_budget_left).
     tracerfyApiKey: process.env.TRACERFY_API_KEY || '',
